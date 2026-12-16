@@ -1,0 +1,654 @@
+diff --git paper_build/include/autoware/multi_object_tracker/association/association.hpp eval_build/include/autoware/multi_object_tracker/association/association.hpp
+index 2c12341..21f0a55 100644
+--- paper_build/include/autoware/multi_object_tracker/association/association.hpp
++++ eval_build/include/autoware/multi_object_tracker/association/association.hpp
+@@ -48,6 +48,14 @@ private:
+   const double score_threshold_;
+   std::unique_ptr<gnn_solver::GnnSolverInterface> gnn_solver_ptr_;
+ 
++  // [T4-RADA eval] RADA weights. Defaults reproduce the published RADA (0.60/0.20/0.20).
++  // Baseline Autoware association is w_dist = 1, w_rel = 0, w_exist = 0.
++  double w_dist_{0.60};
++  double w_rel_{0.20};
++  double w_exist_{0.20};
++  // [T4-RADA eval] distance-only score matrix of the last calcScoreMatrix call
++  Eigen::MatrixXd last_distance_only_matrix_;
++
+ public:
+   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+   DataAssociation(
+@@ -60,6 +68,14 @@ public:
+   Eigen::MatrixXd calcScoreMatrix(
+     const autoware_perception_msgs::msg::DetectedObjects & measurements,
+     const std::list<std::shared_ptr<Tracker>> & trackers);
++  // [T4-RADA eval]
++  void setRadaWeights(const double w_dist, const double w_rel, const double w_exist)
++  {
++    w_dist_ = w_dist;
++    w_rel_ = w_rel;
++    w_exist_ = w_exist;
++  }
++  const Eigen::MatrixXd & getLastDistanceOnlyMatrix() const { return last_distance_only_matrix_; }
+   virtual ~DataAssociation() {}
+ };
+ 
+diff --git paper_build/include/autoware/multi_object_tracker/tracker/model/tracker_base.hpp eval_build/include/autoware/multi_object_tracker/tracker/model/tracker_base.hpp
+index becec46..9cb6688 100644
+--- paper_build/include/autoware/multi_object_tracker/tracker/model/tracker_base.hpp
++++ eval_build/include/autoware/multi_object_tracker/tracker/model/tracker_base.hpp
+@@ -49,6 +49,7 @@ private:
+   int total_no_measurement_count_;
+   int total_measurement_count_;
+   rclcpp::Time last_update_with_measurement_time_;
++  rclcpp::Time creation_time_;  // [T4-RADA eval] time the tracker was created
+   std::vector<float> existence_probabilities_;
+   float total_existence_probability_;
+ 
+@@ -120,6 +121,11 @@ public:
+     return (current_time - last_update_with_measurement_time_).seconds();
+   }
+ 
++  // [T4-RADA eval] read-only accessors used only for logging
++  rclcpp::Time getCreationTime() const { return creation_time_; }
++  rclcpp::Time getLastMeasurementTime() const { return last_update_with_measurement_time_; }
++  unique_identifier_msgs::msg::UUID getUuidForLog() const { return uuid_; }
++
+ protected:
+   unique_identifier_msgs::msg::UUID getUUID() const { return uuid_; }
+   void setClassification(
+diff --git paper_build/lib/association/association.cpp eval_build/lib/association/association.cpp
+index 41ea602..69e4a8d 100644
+--- paper_build/lib/association/association.cpp
++++ eval_build/lib/association/association.cpp
+@@ -155,6 +155,9 @@ Eigen::MatrixXd DataAssociation::calcScoreMatrix(
+ {
+   Eigen::MatrixXd score_matrix =
+     Eigen::MatrixXd::Zero(trackers.size(), measurements.objects.size());
++  // [T4-RADA eval] distance-only (baseline Autoware) scores of the same gated pairs
++  last_distance_only_matrix_ =
++    Eigen::MatrixXd::Zero(trackers.size(), measurements.objects.size());
+   size_t tracker_idx = 0;
+   for (auto tracker_itr = trackers.begin(); tracker_itr != trackers.end();
+        ++tracker_itr, ++tracker_idx) {
+@@ -218,30 +221,26 @@ Eigen::MatrixXd DataAssociation::calcScoreMatrix(
+         }
+ 
+         // all gate is passed
+-        //if (passed_gate) {
+-          //score = (max_dist - std::min(dist, max_dist)) / max_dist;
+-          //if (score < score_threshold_) score = 0.0;
++        // Original Autoware: score = (max_dist - min(dist, max_dist)) / max_dist
++        // RADA (published):  score = 0.60 * S_dist + 0.20 * R + 0.20 * S_exist
++        // [T4-RADA eval] weights are parameters; defaults reproduce the published RADA.
+         if (passed_gate) {
++          const double distance_score = (max_dist - std::min(dist, max_dist)) / max_dist;
+ 
+-          const double distance_score =
+-            (max_dist - std::min(dist, max_dist))
+-            / max_dist;
++          const double reliability_score = (*tracker_itr)->getReliability();
+ 
+-          const double reliability_score =
+-            (*tracker_itr)->getReliability();
++          const double existence_score = (*tracker_itr)->getTotalExistenceProbability();
+ 
+-          const double existence_score =
+-            (*tracker_itr)->getTotalExistenceProbability();
++          score = w_dist_ * distance_score + w_rel_ * reliability_score +
++                  w_exist_ * existence_score;
+ 
+-          score =
+-              0.60 * distance_score +
+-              0.20 * reliability_score +
+-              0.20 * existence_score;
+-          //score = distance_score;
++          if (score < score_threshold_) score = 0.0;
+ 
+-          if (score < score_threshold_)
+-            score = 0.0;
+-        }  
++          // [T4-RADA eval] baseline score for the same pair, used only for logging
++          double distance_only_score = distance_score;
++          if (distance_only_score < score_threshold_) distance_only_score = 0.0;
++          last_distance_only_matrix_(tracker_idx, measurement_idx) = distance_only_score;
++        }
+       }
+       score_matrix(tracker_idx, measurement_idx) = score;
+     }
+diff --git paper_build/lib/tracker/model/tracker_base.cpp eval_build/lib/tracker/model/tracker_base.cpp
+index daa8db5..87dc5f3 100644
+--- paper_build/lib/tracker/model/tracker_base.cpp
++++ eval_build/lib/tracker/model/tracker_base.cpp
+@@ -51,7 +51,8 @@ Tracker::Tracker(
+   no_measurement_count_(0),
+   total_no_measurement_count_(0),
+   total_measurement_count_(1),
+-  last_update_with_measurement_time_(time)
++  last_update_with_measurement_time_(time),
++  creation_time_(time)
+ {
+   // Generate random number
+   std::mt19937 gen(std::random_device{}());
+diff --git paper_build/src/multi_object_tracker_node.cpp eval_build/src/multi_object_tracker_node.cpp
+index 45955ac..87888ab 100644
+--- paper_build/src/multi_object_tracker_node.cpp
++++ eval_build/src/multi_object_tracker_node.cpp
+@@ -28,6 +28,10 @@
+ #include <tf2_ros/create_timer_interface.h>
+ #include <tf2_ros/create_timer_ros.h>
+ 
++#include <chrono>
++#include <filesystem>
++#include <iomanip>
++#include <stdexcept>
+ #include <iterator>
+ #include <list>
+ #include <memory>
+@@ -138,11 +142,27 @@ MultiObjectTracker::MultiObjectTracker(const rclcpp::NodeOptions & node_options)
+     input_channels_[i].is_spawn_enabled = input_is_spawn_enabled[i];
+   }
+ 
++  // [T4-RADA eval] evaluation parameters (defaults keep normal Autoware behaviour)
++  eval_direct_input_ = declare_parameter<bool>("eval.direct_input", false);
++  eval_log_dir_ = declare_parameter<std::string>("eval.log_dir", "");
++
+   // Initialize input manager
+   input_manager_ = std::make_unique<InputManager>(*this);
+-  input_manager_->init(input_channels_);  // Initialize input manager, set subscriptions
+-  input_manager_->setTriggerFunction(
+-    std::bind(&MultiObjectTracker::onTrigger, this));  // Set trigger function
++  if (!eval_direct_input_) {
++    input_manager_->init(input_channels_);  // Initialize input manager, set subscriptions
++    input_manager_->setTriggerFunction(
++      std::bind(&MultiObjectTracker::onTrigger, this));  // Set trigger function
++  } else {
++    if (input_channel_size_ != 1) {
++      throw std::invalid_argument("eval.direct_input supports exactly one input channel");
++    }
++    detected_object_sub_ = create_subscription<DetectedObjects>(
++      input_channels_.at(0).input_topic, rclcpp::QoS{100}.reliable(),
++      std::bind(&MultiObjectTracker::onDirectInput, this, std::placeholders::_1));
++    RCLCPP_INFO(
++      get_logger(), "[T4-RADA eval] direct input mode on topic %s",
++      input_channels_.at(0).input_topic.c_str());
++  }
+ 
+   // Create tf timer
+   auto cti = std::make_shared<tf2_ros::CreateTimerROS>(
+@@ -179,6 +199,24 @@ MultiObjectTracker::MultiObjectTracker(const rclcpp::NodeOptions & node_options)
+       Label::MOTORCYCLE, this->declare_parameter<std::string>("motorcycle_tracker")));
+ 
+     processor_ = std::make_unique<TrackerProcessor>(tracker_map, input_channel_size_);
++
++    // [T4-RADA eval] Adaptive Track Survival. Defaults reproduce the published ATS.
++    const std::string ats_mode = declare_parameter<std::string>("ats.mode", "linear");
++    const double ats_t_min = declare_parameter<double>("ats.t_min", 1.0);
++    const double ats_t_max = declare_parameter<double>("ats.t_max", 3.0);
++    const double ats_fixed_time = declare_parameter<double>("ats.fixed_time", 1.0);
++    if (ats_mode != "linear" && ats_mode != "fixed") {
++      throw std::invalid_argument("ats.mode must be 'linear' or 'fixed'");
++    }
++    processor_->setSurvivalParameters(ats_mode, ats_t_min, ats_t_max, ats_fixed_time);
++    RCLCPP_INFO(
++      get_logger(), "[T4-RADA eval] ats.mode=%s t_min=%.3f t_max=%.3f fixed_time=%.3f",
++      ats_mode.c_str(), ats_t_min, ats_t_max, ats_fixed_time);
++
++    // [T4-RADA eval] publish gate; -1 (default) disables it, as in Autoware
++    const double publish_max_coast = declare_parameter<double>("eval.publish_max_coast", -1.0);
++    processor_->setPublishGate(publish_max_coast);
++    RCLCPP_INFO(get_logger(), "[T4-RADA eval] eval.publish_max_coast=%.3f", publish_max_coast);
+   }
+ 
+   // Data association initialization
+@@ -194,6 +232,41 @@ MultiObjectTracker::MultiObjectTracker(const rclcpp::NodeOptions & node_options)
+     association_ = std::make_unique<DataAssociation>(
+       can_assign_matrix, max_dist_matrix, max_area_matrix, min_area_matrix, max_rad_matrix,
+       min_iou_matrix);
++
++    // [T4-RADA eval] RADA weights. Defaults reproduce the published RADA (0.60/0.20/0.20).
++    const double w_dist = declare_parameter<double>("rada.w_dist", 0.60);
++    const double w_rel = declare_parameter<double>("rada.w_rel", 0.20);
++    const double w_exist = declare_parameter<double>("rada.w_exist", 0.20);
++    association_->setRadaWeights(w_dist, w_rel, w_exist);
++    RCLCPP_INFO(
++      get_logger(), "[T4-RADA eval] rada.w_dist=%.3f w_rel=%.3f w_exist=%.3f", w_dist, w_rel,
++      w_exist);
++  }
++
++  // [T4-RADA eval] log files
++  if (!eval_log_dir_.empty()) {
++    std::filesystem::create_directories(eval_log_dir_);
++    processed_log_.open(eval_log_dir_ + "/processed_frames.csv");
++    deletion_log_.open(eval_log_dir_ + "/deletions.csv");
++    publish_log_.open(eval_log_dir_ + "/published_log.csv");
++    timing_log_.open(eval_log_dir_ + "/timing.csv");
++    if (!processed_log_.is_open() || !deletion_log_.is_open() || !publish_log_.is_open() ||
++        !timing_log_.is_open()) {
++      throw std::runtime_error("cannot open log files in " + eval_log_dir_);
++    }
++    processed_log_ << "stamp_ns,status,n_measurements,n_trackers_before,n_assigned,"
++                      "n_assigned_distance_only,n_assignment_changed,n_spawned,n_trackers_after\n";
++    deletion_log_ << "uuid,label,creation_time,last_measurement_time,deletion_time,"
++                     "total_measurement_count,total_no_measurement_count,survival_limit,reason\n";
++    publish_log_ << "stamp_ns,uuid,elapsed_since_measurement,total_measurement_count,"
++                    "total_no_measurement_count,published\n";
++    processed_log_ << std::setprecision(17);
++    deletion_log_ << std::setprecision(17);
++    publish_log_ << std::setprecision(17);
++    timing_log_ << "stamp_ns,n_measurements,process_ms,publish_ms\n";
++    timing_log_ << std::setprecision(9);
++    eval_logging_ = true;
++    RCLCPP_INFO(get_logger(), "[T4-RADA eval] logging to %s", eval_log_dir_.c_str());
+   }
+ 
+   // Debugger
+@@ -265,7 +338,7 @@ void MultiObjectTracker::onMessage(const ObjectsList & objects_list)
+   debugger_->endMeasurementTime(this->now());
+ }
+ 
+-void MultiObjectTracker::runProcess(
++bool MultiObjectTracker::runProcess(
+   const DetectedObjects & input_objects_msg, const uint & channel_index)
+ {
+   // Get the time of the measurement
+@@ -276,14 +349,14 @@ void MultiObjectTracker::runProcess(
+   const auto self_transform =
+     getTransformAnonymous(tf_buffer_, "base_link", world_frame_id_, measurement_time);
+   if (!self_transform) {
+-    return;
++    return false;
+   }
+ 
+   // Transform the objects to the world frame
+   DetectedObjects transformed_objects;
+   if (!object_recognition_utils::transformObjects(
+         input_objects_msg, world_frame_id_, tf_buffer_, transformed_objects)) {
+-    return;
++    return false;
+   }
+ 
+   /* prediction */
+@@ -299,6 +372,26 @@ void MultiObjectTracker::runProcess(
+       detected_objects, list_tracker);  // row : tracker, col : measurement
+     association_->assign(score_matrix, direct_assignment, reverse_assignment);
+ 
++    // [T4-RADA eval] count assignments that differ from distance-only (baseline) matching
++    // on the same gated pairs. Logging only: the tracker uses direct_assignment above.
++    if (eval_logging_) {
++      std::unordered_map<int, int> direct_d, reverse_d;
++      association_->assign(association_->getLastDistanceOnlyMatrix(), direct_d, reverse_d);
++      int n_changed = 0;
++      const int n_trackers = static_cast<int>(list_tracker.size());
++      for (int t = 0; t < n_trackers; ++t) {
++        const auto a = direct_assignment.find(t);
++        const auto b = direct_d.find(t);
++        const bool in_a = a != direct_assignment.end();
++        const bool in_b = b != direct_d.end();
++        if (in_a != in_b || (in_a && in_b && a->second != b->second)) ++n_changed;
++      }
++      processed_log_ << rclcpp::Time(input_objects_msg.header.stamp).nanoseconds() << ",ok,"
++                     << transformed_objects.objects.size() << "," << n_trackers << ","
++                     << direct_assignment.size() << "," << direct_d.size() << "," << n_changed
++                     << ",";
++    }
++
+     // Collect debug information - tracker list, existence probabilities, association results
+     debugger_->collectObjectInfo(
+       measurement_time, processor_->getListTracker(), channel_index, transformed_objects,
+@@ -312,9 +405,57 @@ void MultiObjectTracker::runProcess(
+   processor_->prune(measurement_time);
+ 
+   /* spawn new tracker */
+-  if (input_manager_->isChannelSpawnEnabled(channel_index)) {
++  // [T4-RADA eval] read the spawn flag from the channel list (identical to the input manager's
++  // flag) so that it also works when the input manager is bypassed in direct input mode
++  const size_t n_before_spawn = processor_->getListTracker().size();
++  if (input_channels_.at(channel_index).is_spawn_enabled) {
+     processor_->spawn(transformed_objects, *self_transform, reverse_assignment, channel_index);
+   }
++  if (eval_logging_) {
++    const size_t n_after = processor_->getListTracker().size();
++    processed_log_ << (n_after - n_before_spawn) << "," << n_after << "\n";
++  }
++  writeDeletionRecords();
++  return true;
++}
++
++// [T4-RADA eval] direct input: process this message once and publish one output for it
++void MultiObjectTracker::onDirectInput(const DetectedObjects::ConstSharedPtr msg)
++{
++  // [T4-RADA eval] wall-clock timing of the tracking step (predict, associate, update,
++  //   spawn, prune) and of building/publishing the output; steady clock, logging only
++  const auto t0 = std::chrono::steady_clock::now();
++  const bool ok = runProcess(*msg, 0);
++  const auto t1 = std::chrono::steady_clock::now();
++  if (!ok && eval_logging_) {
++    processed_log_ << rclcpp::Time(msg->header.stamp).nanoseconds()
++                   << ",tf_fail," << msg->objects.size() << ",,,,,,\n";
++  }
++  if (eval_logging_) processed_log_.flush();
++  publish(rclcpp::Time(msg->header.stamp, this->now().get_clock_type()));
++  const auto t2 = std::chrono::steady_clock::now();
++  if (eval_logging_) {
++    timing_log_ << rclcpp::Time(msg->header.stamp).nanoseconds() << "," << msg->objects.size()
++                << "," << std::chrono::duration<double, std::milli>(t1 - t0).count() << ","
++                << std::chrono::duration<double, std::milli>(t2 - t1).count() << "\n";
++    timing_log_.flush();
++  }
++}
++
++// [T4-RADA eval] write and clear the processor's deletion records
++void MultiObjectTracker::writeDeletionRecords()
++{
++  auto & records = processor_->getDeletionRecords();
++  if (eval_logging_) {
++    for (const auto & r : records) {
++      deletion_log_ << r.uuid_hex << "," << static_cast<int>(r.label) << "," << r.creation_time
++                    << "," << r.last_measurement_time << "," << r.deletion_time << ","
++                    << r.total_measurement_count << "," << r.total_no_measurement_count << ","
++                    << r.survival_limit << "," << r.reason << "\n";
++    }
++    deletion_log_.flush();
++  }
++  records.clear();
+ }
+ 
+ void MultiObjectTracker::checkAndPublish(const rclcpp::Time & time)
+@@ -342,6 +483,19 @@ void MultiObjectTracker::publish(const rclcpp::Time & time) const
+   output_msg.header.frame_id = world_frame_id_;
+   processor_->getTrackedObjects(time, output_msg);
+ 
++  // [T4-RADA eval] log every confident track with its gate decision (logging only)
++  if (eval_logging_) {
++    std::vector<PublishRecord> records;
++    processor_->getPublishRecords(time, records);
++    const auto stamp_ns = time.nanoseconds();
++    for (const auto & r : records) {
++      publish_log_ << stamp_ns << "," << r.uuid_hex << "," << r.elapsed_since_measurement << ","
++                   << r.total_measurement_count << "," << r.total_no_measurement_count << ","
++                   << (r.published ? 1 : 0) << "\n";
++    }
++    publish_log_.flush();
++  }
++
+   // Publish
+   tracked_objects_pub_->publish(output_msg);
+   published_time_publisher_->publish_if_subscribed(tracked_objects_pub_, output_msg.header.stamp);
+diff --git paper_build/src/multi_object_tracker_node.hpp eval_build/src/multi_object_tracker_node.hpp
+index db5eaaa..70f9335 100644
+--- paper_build/src/multi_object_tracker_node.hpp
++++ eval_build/src/multi_object_tracker_node.hpp
+@@ -44,6 +44,7 @@
+ #include <tf2_ros/buffer.h>
+ #include <tf2_ros/transform_listener.h>
+ 
++#include <fstream>
+ #include <list>
+ #include <map>
+ #include <memory>
+@@ -91,13 +92,27 @@ private:
+   std::vector<InputChannel> input_channels_{};
+   size_t input_channel_size_{};
+ 
++  // [T4-RADA eval] offline evaluation mode
++  //   direct input: every received DetectedObjects message is processed exactly once, in
++  //   arrival order, and one TrackedObjects message is published for it. This bypasses the
++  //   input manager's latency-based buffering, which is only needed for multi-sensor timing.
++  bool eval_direct_input_{false};
++  std::string eval_log_dir_;
++  bool eval_logging_{false};
++  std::ofstream processed_log_;
++  std::ofstream deletion_log_;
++  mutable std::ofstream publish_log_;  // written from publish(), which is const
++  std::ofstream timing_log_;  // [T4-RADA eval] per-frame processing time
++  void onDirectInput(const DetectedObjects::ConstSharedPtr msg);
++  void writeDeletionRecords();
++
+   // callback functions
+   void onTimer();
+   void onTrigger();
+   void onMessage(const ObjectsList & objects_list);
+ 
+   // publish processes
+-  void runProcess(const DetectedObjects & input_objects_msg, const uint & channel_index);
++  bool runProcess(const DetectedObjects & input_objects_msg, const uint & channel_index);
+   void checkAndPublish(const rclcpp::Time & time);
+   void publish(const rclcpp::Time & time) const;
+   inline bool shouldTrackerPublish(const std::shared_ptr<const Tracker> tracker) const;
+diff --git paper_build/src/processor/processor.cpp eval_build/src/processor/processor.cpp
+index 24f1a33..1579f68 100644
+--- paper_build/src/processor/processor.cpp
++++ eval_build/src/processor/processor.cpp
+@@ -126,45 +126,57 @@ void TrackerProcessor::prune(const rclcpp::Time & time)
+   // Check tracker overlap: if the tracker is overlapped, delete the one with lower IOU
+   removeOverlappedTracker(time);
+ }
+-/*
++// Original Autoware (fixed lifetime):
++//   is_old = max_elapsed_time_ (1.0 s) < elapsed time since the last measurement
++// Published ATS:
++//   R = N_m / (N_m + N_mm + 1);  is_old = (1.0 + 2.0 * R) < elapsed time
++// [T4-RADA eval] both are selectable; defaults reproduce the published ATS.
+ void TrackerProcessor::removeOldTracker(const rclcpp::Time & time)
+ {
+-  // Check elapsed time from last update
+   for (auto itr = list_tracker_.begin(); itr != list_tracker_.end(); ++itr) {
+-    const bool is_old = max_elapsed_time_ < (*itr)->getElapsedTimeFromLastUpdate(time);
+-    // If the tracker is old, delete it
+-    if (is_old) {
+-      auto erase_itr = itr;
+-      --itr;
+-      list_tracker_.erase(erase_itr);
++    double survival_limit = ats_fixed_time_;
++    if (ats_mode_ == "linear") {
++      const double reliability =
++        static_cast<double>((*itr)->getTotalMeasurementCount()) /
++        static_cast<double>(
++          (*itr)->getTotalMeasurementCount() + (*itr)->getTotalNoMeasurementCount() + 1);
++      survival_limit = ats_t_min_ + (ats_t_max_ - ats_t_min_) * reliability;
+     }
+-  }
+-}
+-*/
+-void TrackerProcessor::removeOldTracker(const rclcpp::Time & time)
+-{
+-  for (auto itr = list_tracker_.begin(); itr != list_tracker_.end(); ++itr) {
+-
+-    const double reliability =
+-      static_cast<double>((*itr)->getTotalMeasurementCount()) /
+-      static_cast<double>(
+-        (*itr)->getTotalMeasurementCount() +
+-        (*itr)->getTotalNoMeasurementCount() + 1);
+ 
+-    const double adaptive_max_time =
+-      1.0 + 2.0 * reliability;
+-
+-    const bool is_old =
+-      adaptive_max_time <
+-      (*itr)->getElapsedTimeFromLastUpdate(time);
++    const bool is_old = survival_limit < (*itr)->getElapsedTimeFromLastUpdate(time);
+ 
+     if (is_old) {
++      recordDeletion(*itr, time, survival_limit, "timeout");
+       auto erase_itr = itr;
+       --itr;
+       list_tracker_.erase(erase_itr);
+     }
+   }
+ }
++
++// [T4-RADA eval] logging helper, does not change tracker behaviour
++void TrackerProcessor::recordDeletion(
++  const std::shared_ptr<Tracker> & tracker, const rclcpp::Time & time,
++  const double survival_limit, const std::string & reason)
++{
++  DeletionRecord rec;
++  const auto uuid = tracker->getUuidForLog();
++  static const char * hex = "0123456789abcdef";
++  rec.uuid_hex.reserve(32);
++  for (const auto b : uuid.uuid) {
++    rec.uuid_hex.push_back(hex[(b >> 4) & 0x0F]);
++    rec.uuid_hex.push_back(hex[b & 0x0F]);
++  }
++  rec.label = tracker->getHighestProbLabel();
++  rec.creation_time = tracker->getCreationTime().seconds();
++  rec.last_measurement_time = tracker->getLastMeasurementTime().seconds();
++  rec.deletion_time = time.seconds();
++  rec.total_measurement_count = tracker->getTotalMeasurementCount();
++  rec.total_no_measurement_count = tracker->getTotalNoMeasurementCount();
++  rec.survival_limit = survival_limit;
++  rec.reason = reason;
++  deletion_records_.push_back(rec);
++}
+ // This function removes overlapped trackers based on distance and IoU criteria
+ void TrackerProcessor::removeOverlappedTracker(const rclcpp::Time & time)
+ {
+@@ -226,11 +238,13 @@ void TrackerProcessor::removeOverlappedTracker(const rclcpp::Time & time)
+ 
+       // Delete the tracker
+       if (should_delete_tracker1) {
++        recordDeletion(*itr1, time, -1.0, "overlap");
+         itr1 = list_tracker_.erase(itr1);
+         --itr1;
+         break;
+       }
+       if (should_delete_tracker2) {
++        recordDeletion(*itr2, time, -1.0, "overlap");
+         itr2 = list_tracker_.erase(itr2);
+         --itr2;
+       }
+@@ -253,6 +267,8 @@ void TrackerProcessor::getTrackedObjects(
+   for (const auto & tracker : list_tracker_) {
+     // Skip if the tracker is not confident
+     if (!isConfidentTracker(tracker)) continue;
++    // [T4-RADA eval] publish gate (disabled by default)
++    if (!passesPublishGate(tracker, time)) continue;
+     // Get the tracked object, extrapolated to the given time
+     autoware_perception_msgs::msg::TrackedObject tracked_object;
+     if (tracker->getTrackedObject(time, tracked_object)) {
+@@ -261,6 +277,40 @@ void TrackerProcessor::getTrackedObjects(
+   }
+ }
+ 
++// [T4-RADA eval] publish gate: measured within the last publish_max_coast_ seconds.
++//   A 1 microsecond tolerance absorbs floating-point error at the boundary.
++bool TrackerProcessor::passesPublishGate(
++  const std::shared_ptr<Tracker> & tracker, const rclcpp::Time & time) const
++{
++  if (publish_max_coast_ < 0.0) return true;
++  return tracker->getElapsedTimeFromLastUpdate(time) <= publish_max_coast_ + 1e-6;
++}
++
++// [T4-RADA eval] logging helper, does not change tracker behaviour. Lists every confident
++//   track that getTrackedObjects() would publish without the gate, with the gate decision.
++void TrackerProcessor::getPublishRecords(
++  const rclcpp::Time & time, std::vector<PublishRecord> & records) const
++{
++  static const char * hex = "0123456789abcdef";
++  for (const auto & tracker : list_tracker_) {
++    if (!isConfidentTracker(tracker)) continue;
++    autoware_perception_msgs::msg::TrackedObject tracked_object;
++    if (!tracker->getTrackedObject(time, tracked_object)) continue;
++    PublishRecord rec;
++    const auto uuid = tracker->getUuidForLog();
++    rec.uuid_hex.reserve(32);
++    for (const auto b : uuid.uuid) {
++      rec.uuid_hex.push_back(hex[(b >> 4) & 0x0F]);
++      rec.uuid_hex.push_back(hex[b & 0x0F]);
++    }
++    rec.elapsed_since_measurement = tracker->getElapsedTimeFromLastUpdate(time);
++    rec.total_measurement_count = tracker->getTotalMeasurementCount();
++    rec.total_no_measurement_count = tracker->getTotalNoMeasurementCount();
++    rec.published = passesPublishGate(tracker, time);
++    records.push_back(rec);
++  }
++}
++
+ void TrackerProcessor::getTentativeObjects(
+   const rclcpp::Time & time,
+   autoware_perception_msgs::msg::TrackedObjects & tentative_objects) const
+diff --git paper_build/src/processor/processor.hpp eval_build/src/processor/processor.hpp
+index 851a0f6..abbc0de 100644
+--- paper_build/src/processor/processor.hpp
++++ eval_build/src/processor/processor.hpp
+@@ -31,6 +31,30 @@
+ 
+ namespace autoware::multi_object_tracker
+ {
++// [T4-RADA eval] one record per deleted tracker, for logging only
++struct DeletionRecord
++{
++  std::string uuid_hex;
++  std::uint8_t label;
++  double creation_time;          // [s]
++  double last_measurement_time;  // [s]
++  double deletion_time;          // [s]
++  int total_measurement_count;
++  int total_no_measurement_count;
++  double survival_limit;  // [s] survival time in force at deletion (timeout deletions)
++  std::string reason;     // "timeout" or "overlap"
++};
++
++// [T4-RADA eval] one confident track at one publish instant (logging only)
++struct PublishRecord
++{
++  std::string uuid_hex;
++  double elapsed_since_measurement;  // [s] publish time - last measurement time
++  int total_measurement_count;
++  int total_no_measurement_count;
++  bool published;  // false if the publish gate withheld it
++};
++
+ class TrackerProcessor
+ {
+ public:
+@@ -61,6 +85,30 @@ public:
+ 
+   void getExistenceProbabilities(std::vector<std::vector<float>> & existence_vectors) const;
+ 
++  // [T4-RADA eval] Adaptive Track Survival settings.
++  //   ats_mode "linear" (published ATS): T = t_min + (t_max - t_min) * R
++  //   ats_mode "fixed"  (Autoware baseline / control): T = fixed_time
++  //   R = N_m / (N_m + N_mm + 1)
++  void setSurvivalParameters(
++    const std::string & ats_mode, const double t_min, const double t_max, const double fixed_time)
++  {
++    ats_mode_ = ats_mode;
++    ats_t_min_ = t_min;
++    ats_t_max_ = t_max;
++    ats_fixed_time_ = fixed_time;
++  }
++  // [T4-RADA eval] deletion records collected since the last call; the caller clears them
++  std::vector<DeletionRecord> & getDeletionRecords() { return deletion_records_; }
++
++  // [T4-RADA eval] publish gate. A confident track is published only if it was measured
++  //   within the last max_coast seconds. It changes ONLY what is published: association,
++  //   survival and deletion are untouched, so a withheld (coasting) track can still be
++  //   re-associated and keeps its ID. max_coast < 0 disables the gate (Autoware default).
++  void setPublishGate(const double max_coast) { publish_max_coast_ = max_coast; }
++  double getPublishGate() const { return publish_max_coast_; }
++  // [T4-RADA eval] every confident track at this instant, with its gate decision
++  void getPublishRecords(const rclcpp::Time & time, std::vector<PublishRecord> & records) const;
++
+ private:
+   std::map<std::uint8_t, std::string> tracker_map_;
+   std::list<std::shared_ptr<Tracker>> list_tracker_;
+@@ -73,6 +121,18 @@ private:
+   double distance_threshold_;         // [m]
+   int confident_count_threshold_;     // [count]
+ 
++  // [T4-RADA eval] survival settings. Defaults reproduce the published ATS (1 s + 2 s * R).
++  std::string ats_mode_{"linear"};
++  double ats_t_min_{1.0};
++  double ats_t_max_{3.0};
++  double ats_fixed_time_{1.0};
++  std::vector<DeletionRecord> deletion_records_;
++  double publish_max_coast_{-1.0};  // [s] < 0: gate disabled
++  bool passesPublishGate(const std::shared_ptr<Tracker> & tracker, const rclcpp::Time & time) const;
++  void recordDeletion(
++    const std::shared_ptr<Tracker> & tracker, const rclcpp::Time & time,
++    const double survival_limit, const std::string & reason);
++
+   void removeOldTracker(const rclcpp::Time & time);
+   void removeOverlappedTracker(const rclcpp::Time & time);
+   std::shared_ptr<Tracker> createNewTracker(

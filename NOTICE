@@ -1,0 +1,15 @@
+RADA-ATS for the Autoware multi-object tracker
+
+This repository contains a modified copy of the autoware_multi_object_tracker
+package from Autoware Universe (commit 2512383a, 25 July 2024),
+Copyright TIER IV, Inc. and the Autoware contributors, licensed under the
+Apache License, Version 2.0. The modifications (Reliability-Aware Data
+Association, Adaptive Track Survival, the measurement-gated output and the
+evaluation logging) are released under the same licence.
+
+third_party/trackeval is an unmodified copy of TrackEval by Jonathon Luiten
+(https://github.com/JonathonLuiten/TrackEval, commit 12c8791), MIT licence,
+see third_party/trackeval/LICENSE_TrackEval.
+
+The TIER IV T4 sample dataset is not redistributed here. Download it from
+its official source and follow its terms of use.

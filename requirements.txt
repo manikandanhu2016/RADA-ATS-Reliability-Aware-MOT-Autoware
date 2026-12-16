@@ -1,0 +1,6 @@
+# Python packages for the evaluation scripts (ROS 2 Humble provides rclpy, rosbag2_py, tf2_ros and message packages)
+numpy>=1.21
+scipy>=1.8
+pandas>=1.4
+matplotlib>=3.5
+pillow>=9.0
